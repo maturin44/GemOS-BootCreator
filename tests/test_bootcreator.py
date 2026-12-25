@@ -214,13 +214,36 @@ class TestBootCreatorCore(unittest.TestCase):
                 ameta = bc.verify_gbs_file(aout)
                 self.assertGreaterEqual(ameta["frame_count"], 18)
 
-    def test_exact_60fps_frame_holds_and_runtime_parity(self):
-        for fps, dur_ms in ((60, 5000), (60, 3333), (30, 5000), (24, 4125), (15, 2500)):
+    def test_exact_frame_holds_and_runtime_parity(self):
+        for fps, dur_ms in ((30, 5000), (30, 3333), (24, 4125), (15, 2500)):
             n_frames = int(round((dur_ms / 1000.0) * fps))
             holds = bc.compute_frame_holds_ms(n_frames, dur_ms)
             self.assertEqual(len(holds), n_frames)
             self.assertEqual(sum(holds), dur_ms)
             self.assertTrue(all(h >= 1 for h in holds))
+
+    def test_hardware_fps_cap_native_matching_and_dedup(self):
+        # 60fps source caps cleanly to MAX_HW_FPS (30)
+        info60 = bc.MediaInfo(Path("v.mp4"), "video", 1920, 1080, 10.0, 60.0, 600)
+        self.assertAlmostEqual(bc.choose_effective_fps(info60, 60), 30.0, places=2)
+        self.assertAlmostEqual(bc.choose_effective_fps(info60, 30), 30.0, places=2)
+        self.assertAlmostEqual(bc.choose_effective_fps(info60, 24), 24.0, places=2)
+
+        # 24fps source under 30fps cap keeps native 24fps (zero 24->30 judder)
+        info24 = bc.MediaInfo(Path("film.mp4"), "video", 1920, 1080, 10.0, 23.976, 240)
+        self.assertAlmostEqual(bc.choose_effective_fps(info24, 30), 23.976, places=3)
+
+        # 30fps source under 30fps cap keeps exact 30fps
+        info30 = bc.MediaInfo(Path("moon.webm"), "video", 3840, 2160, 120.0, 30.0, 3600)
+        self.assertAlmostEqual(bc.choose_effective_fps(info30, 30), 30.0, places=2)
+
+        # Consecutive identical frames collapse while preserving exact total duration
+        im_a = Image.new("RGB", (16, 16), (10, 20, 30))
+        im_b = Image.new("RGB", (16, 16), (200, 100, 50))
+        dedup = bc.deduplicate_frames([(im_a, 33), (im_a, 33), (im_b, 34), (im_a, 33)])
+        self.assertEqual(len(dedup), 3)
+        self.assertEqual([h for _, h in dedup], [66, 34, 33])
+        self.assertEqual(sum(h for _, h in dedup), 133)
 
 
 if __name__ == "__main__":
