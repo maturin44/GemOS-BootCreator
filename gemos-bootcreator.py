@@ -17,7 +17,10 @@ License: GNU General Public License v3.0 or later (GPL-3.0-or-later)
 from __future__ import annotations
 
 import argparse
+import array
+import bisect
 import io
+import itertools
 import math
 import os
 import re
@@ -39,7 +42,7 @@ except ImportError:
     Image = None  # type: ignore
     ImageEnhance = None  # type: ignore
 
-__version__ = "1.0.0"
+__version__ = "1.0.1"
 
 # Game Bub Rev 4 / GEM OS hardware constants
 SCREEN_W = 360
@@ -118,7 +121,7 @@ class MediaInfo:
 class ExportSettings:
     start_s: float = 0.0
     end_s: float = MAX_CLIP_SECONDS
-    fps: int = 24
+    fps: int = 60
     fit: str = "contain"  # "contain", "cover", "stretch" (applies to cropped region)
     # Normalized crop box in source image space [0..1]
     crop_x: float = 0.0
@@ -275,6 +278,12 @@ def default_title_for_path(path: Path) -> str:
 # ============================================================================
 # ARGB1555 Pixel Packing & GBS1 RLE16 Codec
 # ============================================================================
+_R_ARGB1555_LUT = [0x8000 | ((i & 0xF8) << 7) for i in range(256)]
+_G_ARGB1555_LUT = [(i & 0xF8) << 2 for i in range(256)]
+_B_ARGB1555_LUT = [(i & 0xF8) >> 3 for i in range(256)]
+_IS_BIG_ENDIAN = sys.byteorder == "big"
+
+
 def rgb888_to_argb1555(r: int, g: int, b: int) -> int:
     return 0x8000 | ((r & 0xF8) << 7) | ((g & 0xF8) << 2) | ((b & 0xF8) >> 3)
 
@@ -286,36 +295,72 @@ def quantize_rgb_image_to_15bit(rgb: Image.Image) -> Image.Image:
 
 
 def image_to_argb1555_pixels(rgb: Image.Image) -> list[int]:
-    im = rgb.convert("RGB")
-    data = im.get_flattened_data() if hasattr(im, "get_flattened_data") else im.getdata()
-    return [rgb888_to_argb1555(r, g, b) for (r, g, b) in data]
+    raw = rgb.convert("RGB").tobytes()
+    rl, gl, bl = _R_ARGB1555_LUT, _G_ARGB1555_LUT, _B_ARGB1555_LUT
+    return [rl[r] | gl[g] | bl[b] for r, g, b in zip(raw[0::3], raw[1::3], raw[2::3])]
 
 
 def rle16_encode(pixels: list[int]) -> bytes:
-    """Encode ARGB1555 pixels in GEM OS GBS1 RLE16 format."""
+    """Fast GBS1 RLE16 encoder using C-speed itertools.groupby + array('H') bulk packing."""
     out = bytearray()
-    n = len(pixels)
-    i = 0
-    while i < n:
-        run = 1
-        while i + run < n and run < 128 and pixels[i + run] == pixels[i]:
-            run += 1
-        if run >= 3:
-            out.append(0x80 | (run - 1))
-            out.extend(struct.pack("<H", pixels[i]))
-            i += run
+    lit: list[int] = []
+
+    def _flush_lit() -> None:
+        nonlocal lit
+        idx = 0
+        ln = len(lit)
+        while idx < ln:
+            chunk = lit[idx : idx + 128]
+            out.append(len(chunk) - 1)
+            arr = array.array("H", chunk)
+            if _IS_BIG_ENDIAN:
+                arr.byteswap()
+            out.extend(arr.tobytes())
+            idx += 128
+        lit = []
+
+    for val, grp in itertools.groupby(pixels):
+        cnt = sum(1 for _ in grp)
+        if cnt >= 3:
+            if lit:
+                _flush_lit()
+            lo = val & 0xFF
+            hi = (val >> 8) & 0xFF
+            while cnt > 0:
+                run = 128 if cnt > 128 else cnt
+                out.append(0x80 | (run - 1))
+                out.append(lo)
+                out.append(hi)
+                cnt -= run
         else:
-            lit_start = i
-            lit_len = 0
-            while i < n and lit_len < 128:
-                if i + 2 < n and pixels[i] == pixels[i + 1] == pixels[i + 2]:
-                    break
-                i += 1
-                lit_len += 1
-            out.append(lit_len - 1)
-            for p in pixels[lit_start : lit_start + lit_len]:
-                out.extend(struct.pack("<H", p))
+            if cnt == 1:
+                lit.append(val)
+            else:
+                lit.append(val)
+                lit.append(val)
+            if len(lit) >= 128:
+                _flush_lit()
+
+    if lit:
+        _flush_lit()
     return bytes(out)
+
+
+def compute_frame_holds_ms(n_frames: int, target_ms: int) -> list[int]:
+    """Distribute exact target_ms across n_frames so sum(holds) == target_ms with zero rounding drift."""
+    n = max(1, int(n_frames))
+    tot = max(16, int(target_ms))
+    holds: list[int] = []
+    prev = 0
+    for i in range(1, n + 1):
+        cur = int(round(i * tot / n))
+        h = max(1, cur - prev)
+        holds.append(h)
+        prev += h
+    diff = tot - prev
+    if diff != 0 and holds[-1] + diff >= 1:
+        holds[-1] += diff
+    return holds
 
 
 def rle16_decode(blob: bytes, expected_pixels: int) -> list[int]:
@@ -690,6 +735,7 @@ def render_clip_exact(
     clip_dur = max(MIN_CLIP_SECONDS, end_s - start_s)
     max_frames = min(MAX_HW_FRAMES, max(1, int(round(clip_dur * fps))))
 
+    target_ms = max(100, int(round(clip_dur * 1000.0)))
     frames: list[tuple[Image.Image, int]] = []
     if progress_cb:
         progress_cb(0.05, "Extracting video frames...")
@@ -711,15 +757,16 @@ def render_clip_exact(
         pngs = sorted(fdir.glob("f_*.png"))
         if not pngs:
             raise RuntimeError("No frames were extracted from this video clip.")
-        hold_ms = max(16, int(round(1000.0 / fps)))
         total_n = len(pngs)
+        holds = compute_frame_holds_ms(total_n, target_ms)
+        t_acc = 0.0
         for i, p in enumerate(pngs):
-            t_rel = i / float(fps)
-            fade = compute_fade_gain(t_rel, clip_dur, cfg.fade_in_s, cfg.fade_out_s)
+            fade = compute_fade_gain(t_acc, clip_dur, cfg.fade_in_s, cfg.fade_out_s)
             with Image.open(p) as im:
                 framed = crop_and_frame_image(im, crop_box, cfg.fit, bg_rgb, fade, quantize_15bit=True)
-            frames.append((framed, hold_ms))
-            if progress_cb and (i % 4 == 0 or i == total_n - 1):
+            frames.append((framed, holds[i]))
+            t_acc += holds[i] / 1000.0
+            if progress_cb and (i % 6 == 0 or i == total_n - 1):
                 progress_cb(0.10 + 0.55 * (i + 1) / total_n, f"Processing frame {i + 1}/{total_n}...")
 
     elif info.kind == "gif":
@@ -736,29 +783,34 @@ def render_clip_exact(
                 acc += d / 1000.0
             if not src_list:
                 im.seek(0)
-                src_list.append((im.convert("RGBA").copy(), 0.0, int(round(clip_dur * 1000))))
+                src_list.append((im.convert("RGBA").copy(), 0.0, target_ms))
         total_n = len(src_list)
         for i, (raw_im, t_rel, hold_ms) in enumerate(src_list):
             fade = compute_fade_gain(t_rel, clip_dur, cfg.fade_in_s, cfg.fade_out_s)
             framed = crop_and_frame_image(raw_im, crop_box, cfg.fit, bg_rgb, fade, quantize_15bit=True)
-            frames.append((framed, hold_ms))
+            frames.append((framed, max(10, hold_ms)))
             if progress_cb:
                 progress_cb(0.10 + 0.55 * (i + 1) / total_n, f"Processing frame {i + 1}/{total_n}...")
+        if frames and sum(h for _, h in frames) > target_ms:
+            over = sum(h for _, h in frames) - target_ms
+            last_im, last_h = frames[-1]
+            frames[-1] = (last_im, max(16, last_h - over))
 
     elif info.kind == "folder":
         imgs = sorted(p for p in info.path.iterdir() if p.is_file() and p.suffix.lower() in IMAGE_EXTS)
         i0 = max(0, int(round(start_s * fps)))
         i1 = min(len(imgs), max(i0 + 1, int(round(end_s * fps))))
         subset = imgs[i0:i1][:MAX_HW_FRAMES]
-        hold_ms = max(16, int(round(1000.0 / fps)))
         total_n = len(subset)
+        holds = compute_frame_holds_ms(total_n, target_ms)
+        t_acc = 0.0
         for i, p in enumerate(subset):
-            t_rel = i / float(fps)
-            fade = compute_fade_gain(t_rel, clip_dur, cfg.fade_in_s, cfg.fade_out_s)
+            fade = compute_fade_gain(t_acc, clip_dur, cfg.fade_in_s, cfg.fade_out_s)
             with Image.open(p) as im:
                 framed = crop_and_frame_image(im, crop_box, cfg.fit, bg_rgb, fade, quantize_15bit=True)
-            frames.append((framed, hold_ms))
-            if progress_cb:
+            frames.append((framed, holds[i]))
+            t_acc += holds[i] / 1000.0
+            if progress_cb and (i % 6 == 0 or i == total_n - 1):
                 progress_cb(0.10 + 0.55 * (i + 1) / total_n, f"Processing frame {i + 1}/{total_n}...")
 
     else:  # static image
@@ -766,15 +818,16 @@ def render_clip_exact(
             base_im = raw_im.convert("RGBA").copy()
         if cfg.fade_in_s > 0.01 or cfg.fade_out_s > 0.01:
             n_f = max(2, min(MAX_HW_FRAMES, int(round(clip_dur * fps))))
-            hold_ms = max(16, int(round(1000.0 / fps)))
+            holds = compute_frame_holds_ms(n_f, target_ms)
+            t_acc = 0.0
             for i in range(n_f):
-                t_rel = i / float(fps)
-                fade = compute_fade_gain(t_rel, clip_dur, cfg.fade_in_s, cfg.fade_out_s)
+                fade = compute_fade_gain(t_acc, clip_dur, cfg.fade_in_s, cfg.fade_out_s)
                 framed = crop_and_frame_image(base_im, crop_box, cfg.fit, bg_rgb, fade, quantize_15bit=True)
-                frames.append((framed, hold_ms))
+                frames.append((framed, holds[i]))
+                t_acc += holds[i] / 1000.0
         else:
             framed = crop_and_frame_image(base_im, crop_box, cfg.fit, bg_rgb, 1.0, quantize_15bit=True)
-            frames.append((framed, max(300, int(round(clip_dur * 1000)))))
+            frames.append((framed, max(300, target_ms)))
 
     total_s = sum(h for _, h in frames) / 1000.0
     audio_bytes = b""
@@ -837,8 +890,11 @@ def export_gbs(
             if len(rle) < raw_sz:
                 blob, enc = rle, 1
             else:
-                blob, enc = struct.pack(f"<{len(px)}H", *px), 0
-            frame_entries.extend(struct.pack("<IIHH", data_cursor, len(blob), enc, min(65535, max(16, hold_ms))))
+                arr = array.array("H", px)
+                if _IS_BIG_ENDIAN:
+                    arr.byteswap()
+                blob, enc = arr.tobytes(), 0
+            frame_entries.extend(struct.pack("<IIHH", data_cursor, len(blob), enc, min(65535, max(1, hold_ms))))
             encoded_frames.append(blob)
             data_cursor += len(blob)
             if progress_cb and (idx % 6 == 0 or idx == len(frames) - 1):
@@ -1131,7 +1187,7 @@ def run_gui(initial_file: Path | None = None, smoke_test: bool = False) -> int:
     # ---- Tk Vars ----
     var_fit = tk.StringVar(value="contain")
     var_lock_32 = tk.BooleanVar(value=True)
-    var_fps = tk.IntVar(value=24)
+    var_fps = tk.IntVar(value=60)
     var_fade_in = tk.DoubleVar(value=0.15)
     var_fade_out = tk.DoubleVar(value=0.25)
     var_inc_audio = tk.BooleanVar(value=True)
@@ -1305,7 +1361,7 @@ def run_gui(initial_file: Path | None = None, smoke_test: bool = False) -> int:
     r3 = tk.Frame(right_col, bg=PANEL)
     r3.pack(fill="x", padx=12, pady=2)
     tk.Label(r3, text="Output FPS:", bg=PANEL, fg=FG, font=(UI_FONT, 8), width=14, anchor="w").pack(side="left")
-    for fps_opt in (15, 20, 24, 30):
+    for fps_opt in (15, 24, 30, 60):
         tk.Radiobutton(
             r3, text=str(fps_opt), value=fps_opt, variable=var_fps, command=lambda: update_estimate(),
             bg=PANEL, fg=FG, selectcolor=CARD, activebackground=PANEL, activeforeground=ACCENT, font=(UI_FONT, 8),
@@ -1851,7 +1907,7 @@ def run_gui(initial_file: Path | None = None, smoke_test: bool = False) -> int:
             except Exception:
                 pass
             state["play_tmpdir"] = None
-        btn_play.configure(text="▶  Play Exact Game Bub Preview")
+        btn_play.configure(text="▶  Play Game Bub Preview")
 
     def toggle_preview_playback() -> None:
         if state["playing"]:
@@ -1868,11 +1924,17 @@ def run_gui(initial_file: Path | None = None, smoke_test: bool = False) -> int:
         btn_play.configure(text="Rendering preview...")
         var_status.set("Rendering exact 360×240 ARGB1555 + PCM1 preview...")
         root.update_idletasks()
+        target_pw, target_ph = state["prev_w"], state["prev_h"]
 
         def worker():
             td = tempfile.TemporaryDirectory(prefix="gemos_prev_")
             try:
                 frames, pcm_b, aflags = render_clip_exact(info, cfg, Path(td.name))
+                # Pre-scale frames on background thread so 60 FPS Tk playback has minimal main-thread latency
+                scaled_frames = [
+                    (rgb_im.resize((target_pw, target_ph), Image.Resampling.NEAREST), hold_ms)
+                    for (rgb_im, hold_ms) in frames
+                ]
                 play_wav: Path | None = None
                 if pcm_b and (aflags & 1):
                     play_wav = Path(td.name) / "preview_pcm1.wav"
@@ -1886,7 +1948,15 @@ def run_gui(initial_file: Path | None = None, smoke_test: bool = False) -> int:
                     state["play_tmpdir"] = td
                     state["playing"] = True
                     btn_play.configure(text="■  Stop Preview")
-                    var_status.set(f"Playing exact Game Bub output ({len(frames)} frames, {cfg.end_s - cfg.start_s:.2f}s)...")
+                    cum_ms = []
+                    acc = 0
+                    for _, h in scaled_frames:
+                        acc += h
+                        cum_ms.append(acc)
+                    total_ms = cum_ms[-1] if cum_ms else 0
+                    var_status.set(
+                        f"Playing exact Game Bub output ({len(scaled_frames)}f @ {cfg.fps}fps, {total_ms / 1000.0:.2f}s exact)..."
+                    )
                     if play_wav:
                         if cfg.audio_delay_ms > 0:
                             root.after(cfg.audio_delay_ms, lambda: audio_player.play(play_wav) if state["playing"] else None)
@@ -1894,29 +1964,46 @@ def run_gui(initial_file: Path | None = None, smoke_test: bool = False) -> int:
                             audio_player.play(play_wav)
 
                     t0 = time.monotonic()
-                    cum_ms = []
-                    acc = 0
-                    for _, h in frames:
-                        acc += h
-                        cum_ms.append(acc)
+                    last_drawn = [-1]
+                    last_tl_ms = [-100.0]
 
-                    def step(idx: int):
-                        if not state["playing"] or idx >= len(frames):
+                    def tick():
+                        if not state["playing"]:
+                            return
+                        elapsed_ms = (time.monotonic() - t0) * 1000.0
+                        if elapsed_ms >= total_ms:
                             stop_preview_playback()
                             state["playhead_s"] = state["start_s"]
                             draw_timeline()
                             refresh_canvas()
-                            var_status.set("Preview finished — export when ready!")
+                            var_status.set(f"Preview finished ({total_ms / 1000.0:.2f}s exact) — export when ready!")
                             return
-                        rgb_im, _hold_ms = frames[idx]
-                        render_final_rgb_to_canvas(rgb_im)
-                        elapsed = time.monotonic() - t0
-                        state["playhead_s"] = min(state["end_s"], state["start_s"] + elapsed)
-                        draw_timeline()
-                        wait_ms = max(8, int(round(cum_ms[idx] - elapsed * 1000.0)))
-                        state["play_after_id"] = root.after(wait_ms, lambda: step(idx + 1))
 
-                    step(0)
+                        # Wall-clock frame lookup: always matches true runtime & stays locked to audio at 60 FPS!
+                        idx = bisect.bisect_right(cum_ms, elapsed_ms)
+                        if idx >= len(scaled_frames):
+                            idx = len(scaled_frames) - 1
+                        if idx != last_drawn[0]:
+                            scaled_im, _ = scaled_frames[idx]
+                            if scaled_im.size != (state["prev_w"], state["prev_h"]):
+                                scaled_im = scaled_im.resize((state["prev_w"], state["prev_h"]), Image.Resampling.NEAREST)
+                            tk_img = make_photo(scaled_im)
+                            state["preview_tk"] = tk_img
+                            prev_canvas.delete("all")
+                            prev_canvas.create_image(0, 0, anchor="nw", image=tk_img)
+                            last_drawn[0] = idx
+
+                        if elapsed_ms - last_tl_ms[0] >= 40.0:
+                            state["playhead_s"] = min(state["end_s"], state["start_s"] + elapsed_ms / 1000.0)
+                            draw_timeline()
+                            last_tl_ms[0] = elapsed_ms
+
+                        now_ms = (time.monotonic() - t0) * 1000.0
+                        next_ms = cum_ms[idx] if idx < len(cum_ms) else total_ms
+                        wait_ms = max(1, min(16, int(math.ceil(next_ms - now_ms))))
+                        state["play_after_id"] = root.after(wait_ms, tick)
+
+                    tick()
 
                 root.after(0, start_ui)
             except Exception as exc:
@@ -2236,7 +2323,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
     ap.add_argument("--no-audio", action="store_true", help="Export silent .gbs (drop audio track)")
     ap.add_argument("--start", type=float, default=0.0, help="Trim start time in seconds (default: 0.0)")
     ap.add_argument("--duration", type=float, default=MAX_CLIP_SECONDS, help=f"Clip length in seconds (capped at {MAX_CLIP_SECONDS:.1f}s)")
-    ap.add_argument("--fps", type=int, default=24, help="Output FPS (1..60, default: 24)")
+    ap.add_argument("--fps", type=int, default=60, help="Output FPS (1..60, default: 60)")
     ap.add_argument("--fit", choices=["contain", "cover", "stretch"], default="contain", help="Screen fit mode")
     ap.add_argument("--crop", type=str, default=None, help="Optional normalized crop box x,y,w,h (e.g. 0.125,0,0.75,1)")
     ap.add_argument("--bg", type=str, default="000000", help="Letterbox background RRGGBB hex")

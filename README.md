@@ -39,9 +39,9 @@ pip install -r requirements.txt   # pillow + imageio-ffmpeg (includes bundled ff
 
 ### CLI Mode
 ```bash
-# Convert a 4-second clip starting at 1.5s, center-cropped to 360x240 at 24 fps
+# Convert a 4-second clip starting at 1.5s, center-cropped to 360x240 at 60 fps
 python3 gemos-bootcreator.py --cli -i intro.mp4 -o my_boot.gbs \
-  --start 1.5 --duration 4.0 --fps 24 --fit cover
+  --start 1.5 --duration 4.0 --fps 60 --fit cover
 
 # Silent boot screen from an MKV or GIF
 python3 gemos-bootcreator.py --cli -i clip.mkv -o silent.gbs --no-audio
@@ -55,7 +55,7 @@ python3 gemos-bootcreator.py --cli -i clip.mkv -o silent.gbs --no-audio
 | :--- | :--- |
 | **Screen Resolution** | `360×240` native (3:2), `ARGB1555` (`RLE16` compressed or raw) |
 | **Recommended / Editor Cap** | Up to **5.0 seconds** in the editor (hardware `GBS1` max is `1,200` frames) |
-| **Frame Rate** | `1–60` FPS (`24` FPS recommended for smooth animation & compact files) |
+| **Frame Rate** | `1–60` FPS (**60 FPS** target default; wall-clock synced so runtime always matches preview) |
 | **Audio (`PCM1` FIFO)** | 16-bit signed PCM, **48 / 24 / 16 / 12 kHz**, mono (recommended) or stereo |
 | **Display Name** | Taken directly from your SD card filename (extension hidden; zero embedded EXIF/title metadata) |
 | **SD Card Folder** | **`/bootscreens/`** at the root of the SD card (`/sdcard/bootscreens/` on device) |

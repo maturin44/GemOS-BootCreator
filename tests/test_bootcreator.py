@@ -214,6 +214,14 @@ class TestBootCreatorCore(unittest.TestCase):
                 ameta = bc.verify_gbs_file(aout)
                 self.assertGreaterEqual(ameta["frame_count"], 18)
 
+    def test_exact_60fps_frame_holds_and_runtime_parity(self):
+        for fps, dur_ms in ((60, 5000), (60, 3333), (30, 5000), (24, 4125), (15, 2500)):
+            n_frames = int(round((dur_ms / 1000.0) * fps))
+            holds = bc.compute_frame_holds_ms(n_frames, dur_ms)
+            self.assertEqual(len(holds), n_frames)
+            self.assertEqual(sum(holds), dur_ms)
+            self.assertTrue(all(h >= 1 for h in holds))
+
 
 if __name__ == "__main__":
     unittest.main()
