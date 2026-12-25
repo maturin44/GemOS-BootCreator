@@ -1,0 +1,273 @@
+name: Build and Release GemOS-BootCreator
+
+on:
+  push:
+    branches:
+      - main
+    paths:
+      - "gemos-bootcreator.py"
+      - "requirements.txt"
+      - "scripts/**"
+      - "tests/**"
+      - ".github/workflows/release.yml"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build-windows:
+    name: Build Windows (.exe)
+    runs-on: windows-latest
+    timeout-minutes: 15
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v7
+
+      - name: Set up Python
+        uses: actions/setup-python@v7
+        with:
+          python-version: "3.12"
+
+      - name: Install build and test dependencies
+        run: python -m pip install --upgrade pip pillow imageio-ffmpeg tkinterdnd2 pyinstaller
+
+      - name: Run unit tests
+        run: python -m unittest discover -s tests -v
+
+      - name: Generate Windows icon
+        run: python scripts/make_icon.py --ico build/gemos-bootcreator.ico
+
+      - name: Build standalone GemOSBootCreator.exe (with bundled ffmpeg + drag-and-drop)
+        run: |
+          pyinstaller --noconfirm --onefile --windowed `
+            --icon build/gemos-bootcreator.ico `
+            --collect-binaries imageio_ffmpeg `
+            --collect-data imageio_ffmpeg `
+            --collect-all tkinterdnd2 `
+            --hidden-import PIL.ImageTk `
+            --hidden-import PIL._tkinter_finder `
+            --hidden-import PIL.PngImagePlugin `
+            --hidden-import PIL.JpegImagePlugin `
+            --hidden-import PIL.WebPImagePlugin `
+            --hidden-import PIL.GifImagePlugin `
+            --hidden-import PIL.BmpImagePlugin `
+            --name GemOSBootCreator `
+            gemos-bootcreator.py
+
+      - name: Verify build output
+        shell: pwsh
+        run: |
+          $exe = "dist/GemOSBootCreator.exe"
+          if (-not (Test-Path $exe)) {
+            Write-Error "Expected $exe to exist after PyInstaller build."
+            exit 1
+          }
+          $item = Get-Item $exe
+          $hash = (Get-FileHash $exe -Algorithm SHA256).Hash
+          Write-Host "Built $($item.FullName) ($($item.Length) bytes, SHA256=$hash)"
+
+      - name: Upload Windows executable artifact
+        uses: actions/upload-artifact@v7
+        with:
+          name: windows-exe
+          path: dist/GemOSBootCreator.exe
+          if-no-files-found: error
+
+  build-linux-appimage:
+    name: Build Linux (x86_64 AppImage)
+    runs-on: ubuntu-22.04
+    timeout-minutes: 15
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v7
+
+      - name: Install system Tk, Xvfb, AppStream, and AppImage packaging tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            python3-venv python3-tk python3-dev tcl-dev tk-dev \
+            xvfb xauth file squashfs-tools libfuse2 appstream
+
+      - name: Create isolated venv with system Python (native Tcl/Tk 8.6)
+        run: |
+          /usr/bin/python3 -m venv .venv
+          .venv/bin/python -m pip install --upgrade pip
+          .venv/bin/python -m pip install pillow imageio-ffmpeg tkinterdnd2 pyinstaller
+
+      - name: Run unit tests
+        run: .venv/bin/python -m unittest discover -s tests -v
+
+      - name: Generate AppImage icon
+        run: .venv/bin/python scripts/make_icon.py --png build/gemos-bootcreator.png
+
+      - name: Build self-contained PyInstaller bundle (--onedir for instant AppImage startup)
+        run: |
+          .venv/bin/pyinstaller --noconfirm --onedir --windowed \
+            --collect-binaries imageio_ffmpeg \
+            --collect-data imageio_ffmpeg \
+            --collect-all tkinterdnd2 \
+            --hidden-import PIL.ImageTk \
+            --hidden-import PIL._tkinter_finder \
+            --hidden-import PIL.PngImagePlugin \
+            --hidden-import PIL.JpegImagePlugin \
+            --hidden-import PIL.WebPImagePlugin \
+            --hidden-import PIL.GifImagePlugin \
+            --hidden-import PIL.BmpImagePlugin \
+            --name GemOSBootCreator \
+            gemos-bootcreator.py
+
+      - name: Trim host-ABI shared libraries (AppImage excludelist)
+        run: |
+          # Let host distro provide core C/C++/X11/OpenGL/fontconfig libs to stay portable
+          # across Ubuntu 22.04/24.04+, Debian, Fedora, Arch, Bazzite, SteamOS, Mint, etc.
+          # IMPORTANT: -maxdepth 1 keeps wheel-private subdirs like pillow.libs/ intact!
+          find dist/GemOSBootCreator/_internal -maxdepth 1 -type f \( \
+            -name 'libstdc++.so*' -o \
+            -name 'libgcc_s.so*' -o \
+            -name 'libexpat.so*' -o \
+            -name 'libfontconfig.so*' -o \
+            -name 'libfreetype.so*' -o \
+            -name 'libdrm.so*' -o \
+            -name 'libGL*.so*' -o \
+            -name 'libX11*.so*' -o \
+            -name 'libxcb*.so*' -o \
+            -name 'libz.so*' \
+          \) -print -delete
+
+      - name: Assemble AppDir (with validated FreeDesktop AppStream metadata)
+        run: |
+          VER="$(python3 -c "import pathlib, re; m = re.search(r'^__version__\s*=\s*[\x22\x27]([^\x22\x27]+)[\x22\x27]', pathlib.Path('gemos-bootcreator.py').read_text(encoding='utf-8'), re.M); assert m; print(m.group(1))")"
+          TODAY="$(date -u +%Y-%m-%d)"
+          APP_ID="io.github.maturin44.gemos_bootcreator"
+
+          rm -rf AppDir
+          mkdir -p AppDir/usr/bin \
+                   AppDir/usr/share/applications \
+                   AppDir/usr/share/metainfo \
+                   AppDir/usr/share/icons/hicolor/256x256/apps
+          cp -a dist/GemOSBootCreator/. AppDir/usr/bin/
+          cp build/gemos-bootcreator.png AppDir/gemos-bootcreator.png
+          cp build/gemos-bootcreator.png AppDir/usr/share/icons/hicolor/256x256/apps/gemos-bootcreator.png
+          ln -sf gemos-bootcreator.png AppDir/.DirIcon
+
+          cat <<'EOF' > AppDir/AppRun
+          #!/bin/sh
+          HERE="$(dirname "$(readlink -f "$0")")"
+          exec "$HERE/usr/bin/GemOSBootCreator" "$@"
+          EOF
+          chmod +x AppDir/AppRun
+
+          cat <<'EOF' > "AppDir/${APP_ID}.desktop"
+          [Desktop Entry]
+          Type=Application
+          Name=GEM OS Boot Screen Creator
+          Comment=Visual video/GIF/image crop and trim editor for Game Bub GEM OS boot screens
+          Exec=GemOSBootCreator %f
+          Icon=gemos-bootcreator
+          Categories=AudioVideo;Video;
+          Terminal=false
+          EOF
+          cp "AppDir/${APP_ID}.desktop" "AppDir/usr/share/applications/${APP_ID}.desktop"
+
+          cat <<EOF > "AppDir/usr/share/metainfo/${APP_ID}.appdata.xml"
+          <?xml version="1.0" encoding="UTF-8"?>
+          <component type="desktop-application">
+            <id>${APP_ID}</id>
+            <metadata_license>CC0-1.0</metadata_license>
+            <project_license>GPL-3.0-or-later</project_license>
+            <name>GEM OS Boot Screen Creator</name>
+            <summary>Visual crop, trim, and converter editor for Game Bub GEM OS boot screens</summary>
+            <description>
+              <p>
+                Create custom animated and audio boot screens (.gbs / GBS1) for the Game Bub (Rev 4)
+                handheld running GEM OS from any video (MP4, AVI, MKV, MOV, WebM), animated GIF/WebP,
+                or PNG image. Includes an interactive 3:2 visual crop box, a 5-second timeline trimmer,
+                and an exact 360x240 ARGB1555 + PCM1 Game Bub preview.
+              </p>
+            </description>
+            <launchable type="desktop-id">${APP_ID}.desktop</launchable>
+            <url type="homepage">https://github.com/maturin44/GemOS-BootCreator</url>
+            <url type="bugtracker">https://github.com/maturin44/GemOS-BootCreator/issues</url>
+            <content_rating type="oars-1.1" />
+            <releases>
+              <release version="${VER}" date="${TODAY}" />
+            </releases>
+          </component>
+          EOF
+
+          appstreamcli validate-tree --no-net AppDir
+
+      - name: Package GemOSBootCreator-x86_64.AppImage
+        run: |
+          curl -fsSL -o appimagetool-x86_64.AppImage \
+            https://github.com/AppImage/appimagetool/releases/download/continuous/appimagetool-x86_64.AppImage
+          chmod +x appimagetool-x86_64.AppImage
+          ARCH=x86_64 ./appimagetool-x86_64.AppImage --appimage-extract-and-run \
+            AppDir GemOSBootCreator-x86_64.AppImage
+          chmod +x GemOSBootCreator-x86_64.AppImage
+          ls -lh GemOSBootCreator-x86_64.AppImage
+          sha256sum GemOSBootCreator-x86_64.AppImage
+
+      - name: Smoke-test packaged AppImage (CLI version + real Tk GUI under Xvfb)
+        run: |
+          ./GemOSBootCreator-x86_64.AppImage --appimage-extract-and-run --version
+          timeout 30 xvfb-run -a -s "-screen 0 1280x900x24" \
+            ./GemOSBootCreator-x86_64.AppImage --appimage-extract-and-run --smoke-test-gui
+
+      - name: Upload Linux AppImage artifact
+        uses: actions/upload-artifact@v7
+        with:
+          name: linux-appimage
+          path: GemOSBootCreator-x86_64.AppImage
+          if-no-files-found: error
+
+  publish-release:
+    name: Publish GitHub Release
+    needs: [build-windows, build-linux-appimage]
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v7
+
+      - name: Download build artifacts
+        uses: actions/download-artifact@v8
+        with:
+          path: release-assets
+          merge-multiple: true
+
+      - name: Read application version & verify LF line endings on Python script
+        id: version
+        run: |
+          VER="$(python3 -c "import pathlib, re; m = re.search(r'^__version__\s*=\s*[\x22\x27]([^\x22\x27]+)[\x22\x27]', pathlib.Path('gemos-bootcreator.py').read_text(encoding='utf-8'), re.M); assert m; print(m.group(1))")"
+          echo "version=$VER" >> "$GITHUB_OUTPUT"
+          python3 -c "from pathlib import Path; p = Path('gemos-bootcreator.py'); raw = p.read_bytes().replace(b'\r\n', b'\n'); p.write_bytes(raw); assert b'\r' not in raw, 'CR found!'"
+          chmod +x release-assets/GemOSBootCreator-x86_64.AppImage gemos-bootcreator.py
+          ls -lh release-assets/
+
+      - name: Create GitHub Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          VER="${{ steps.version.outputs.version }}"
+          SHORT_SHA="${GITHUB_SHA:0:7}"
+          TAG="v${VER}"
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            TAG="v${VER}-${SHORT_SHA}"
+            if gh release view "$TAG" >/dev/null 2>&1; then
+              TAG="${TAG}-r${GITHUB_RUN_NUMBER}"
+            fi
+          fi
+          gh release create "$TAG" \
+            "release-assets/GemOSBootCreator-x86_64.AppImage" \
+            "release-assets/GemOSBootCreator.exe" \
+            "gemos-bootcreator.py" \
+            --target "$GITHUB_SHA" \
+            --title "GemOS-BootCreator $TAG" \
+            --generate-notes \
+            --latest
